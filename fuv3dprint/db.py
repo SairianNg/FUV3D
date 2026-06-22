@@ -110,6 +110,139 @@ class DB:
         ).execute()
 
     # ------------------------------------------------------------------
+    # Reconciliation
+    # ------------------------------------------------------------------
+
+    def get_printing_plate_jobs(self) -> list[dict]:
+        """All Plate Jobs currently in the 'printing' state."""
+        return (
+            self._client.table("plate_jobs")
+            .select("*")
+            .eq("status", "printing")
+            .execute()
+            .data
+        )
+
+    def get_printer(self, printer_id: str) -> Optional[dict]:
+        result = (
+            self._client.table("printers")
+            .select("*")
+            .eq("id", printer_id)
+            .limit(1)
+            .execute()
+        )
+        return result.data[0] if result.data else None
+
+    def advance_to_awaiting_bed_clear(
+        self, job_id: str, submission_id: str, printer_id: str
+    ) -> None:
+        """Mark the plate job awaiting_bed_clear and the printer reserved.
+
+        Two writes in sequence. If the worker crashes between them the
+        inconsistency is repairable: a 'printing' printer with an
+        'awaiting_bed_clear' job is safe — no new job will be assigned to a
+        non-available printer.
+        """
+        self._client.table("plate_jobs").update(
+            {"status": "awaiting_bed_clear", "awaiting_bed_clear_since": _utcnow()}
+        ).eq("id", job_id).execute()
+
+        self._client.table("printers").update(
+            {"status": "reserved", "reserved_for_submission_id": submission_id}
+        ).eq("id", printer_id).execute()
+
+    # ------------------------------------------------------------------
+    # Assignment
+    # ------------------------------------------------------------------
+
+    def get_eligible_queued_jobs(self) -> list[dict]:
+        """Queued jobs where every lower-sequence sibling is terminal (done/cancelled/failed).
+
+        These are the only jobs safe to assign — assigning out-of-order would
+        print plates on the wrong printer or in the wrong order.
+        """
+        queued = (
+            self._client.table("plate_jobs")
+            .select("*")
+            .eq("status", "queued")
+            .order("created_at")
+            .execute()
+            .data
+        )
+        eligible = []
+        for job in queued:
+            if job.get("sequence_number", 1) == 1:
+                eligible.append(job)
+            else:
+                blocking = (
+                    self._client.table("plate_jobs")
+                    .select("id")
+                    .eq("submission_id", job["submission_id"])
+                    .lt("sequence_number", job["sequence_number"])
+                    .not_.in_("status", ["done", "cancelled", "failed"])
+                    .execute()
+                    .data
+                )
+                if not blocking:
+                    eligible.append(job)
+        return eligible
+
+    def get_available_printers(self, filament_type: str) -> list[dict]:
+        return (
+            self._client.table("printers")
+            .select("*")
+            .eq("status", "available")
+            .eq("current_filament", filament_type)
+            .execute()
+            .data
+        )
+
+    def get_reserved_printer_for_submission(
+        self, submission_id: str
+    ) -> Optional[dict]:
+        result = (
+            self._client.table("printers")
+            .select("*")
+            .eq("status", "reserved")
+            .eq("reserved_for_submission_id", submission_id)
+            .limit(1)
+            .execute()
+        )
+        return result.data[0] if result.data else None
+
+    def get_submission(self, submission_id: str) -> Optional[dict]:
+        result = (
+            self._client.table("submissions")
+            .select("*")
+            .eq("id", submission_id)
+            .limit(1)
+            .execute()
+        )
+        return result.data[0] if result.data else None
+
+    def download_gcode(self, gcode_ref: str) -> bytes:
+        """Download a G-code file from Supabase Storage. Returns raw bytes."""
+        return self._client.storage.from_(GCODE_BUCKET).download(gcode_ref)
+
+    def mark_job_printing(self, job_id: str, printer_id: str) -> None:
+        """Transition a queued job to printing, stamp printing_started_at, and mark the printer busy.
+
+        Order matters: stamp the job first (sets printing_started_at so the
+        freshness guard works immediately), then update the printer.
+        """
+        self._client.table("plate_jobs").update(
+            {
+                "status": "printing",
+                "printing_started_at": _utcnow(),
+                "assigned_printer_id": printer_id,
+            }
+        ).eq("id", job_id).execute()
+
+        self._client.table("printers").update({"status": "printing"}).eq(
+            "id", printer_id
+        ).execute()
+
+    # ------------------------------------------------------------------
     # Heartbeat (written by the poll loop, declared here for co-location)
     # ------------------------------------------------------------------
 
