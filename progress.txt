@@ -81,7 +81,42 @@ Commit: 7ff8b7f
 
 ---
 
-## Step 3: Crash recovery — stranded jobs [TODO]
+## Step 3: Crash recovery — stranded jobs [DONE]
+Date: 2026-06-23
+
+Files changed:
+  fuv3dprint/reconciler.py  — added _strand_and_surface() + is_operational branch
+  fuv3dprint/db.py          — added mark_job_failed_stranded(job_id, printer_id)
+  fuv3dprint/tests/test_worker_loop.py — 7 new tests in TestStrandedJobDetection
+
+What was built:
+  Reconciler's _reconcile_one() now handles Crash Moment 1 (ADR 0007):
+    After the healthy checks (printing+match, operational+match+100%),
+    if OctoPrint is Operational and the healthy completion case didn't fire:
+      - No filename match → job never ran (true strand)
+      - Wrong filename → different job ran, ours didn't
+      - Our filename but <100% → print was interrupted
+    In all these cases: mark_job_failed_stranded() + Discord alert.
+    Fresh jobs (<PRINTING_FRESHNESS_SECS) still skipped (existing guard).
+    Null printing_started_at treated as old enough to judge (stamp lost in crash).
+    Non-Operational states (Paused, Error, Offline) left for a future step.
+
+  mark_job_failed_stranded():
+    1. plate_job → failed
+    2. printer → available, reserved_for_submission_id = null
+    (printer freed because bed is empty — job never printed)
+
+Done-when criteria satisfied:
+  [x] Stranded job (OctoPrint idle, no match, past freshness) → failed + Discord alert
+  [x] Fresh job (seconds old) → left untouched this cycle
+
+Tests: 7 new, 41 total passed
+
+Commit: b63cad5
+
+---
+
+## Step 4: Crash recovery — finished while worker was dead [TODO]
 ## Step 4: Crash recovery — finished while worker was dead [TODO]
 ## Step 5: 7am sweep + startup ordering [TODO]
 ## Step 6: TA cancel + cancelled status [TODO]
