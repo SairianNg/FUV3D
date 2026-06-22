@@ -1,12 +1,19 @@
-"""Tests for the poll loop healthy path — Build Order step 2.
+"""Tests for the poll loop healthy path and crash recovery — Build Order steps 2 & 3.
 
-Observable behaviors verified:
+Step 2 behaviors:
   - A queued job with all earlier siblings done gets assigned and starts printing.
   - A finished print (OctoPrint idle + filename match at 100%) moves to awaiting_bed_clear.
   - No new job starts outside 7am–11pm.
   - A print already running (OctoPrint reporting Printing + filename match) is not touched.
-  - State comes from polling OctoPrint (OctoPrint client is called, no other signal).
+  - State comes from polling OctoPrint; no other signal.
   - Loop order: reconcile runs before assign each cycle.
+
+Step 3 behaviors:
+  - A stranded job (OctoPrint idle, no filename match, past freshness) → failed + Discord alert.
+  - A stranded job with wrong filename → failed + Discord alert.
+  - A print interrupted mid-way (matching filename, <100%) → failed + Discord alert.
+  - A job only seconds old is never stranded this cycle (freshness skip).
+  - A null printing_started_at is treated as old enough to judge.
 """
 import uuid
 from datetime import datetime, timezone, timedelta
@@ -345,3 +352,128 @@ class TestPollLoopOrdering:
             _one_cycle(db, slicer, octoprint)
 
         db.write_heartbeat.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Step 3: Crash recovery — stranded jobs
+# ---------------------------------------------------------------------------
+
+
+class TestStrandedJobDetection:
+    def _setup_job_and_printer(self, started_ago_secs: int = 120):
+        job = _job(started_ago_secs=started_ago_secs)
+        printer = _printer(printer_id=job["assigned_printer_id"], status="printing")
+        db = _mock_db()
+        db.get_printing_plate_jobs.return_value = [job]
+        db.get_printer.return_value = printer
+        return job, printer, db
+
+    def test_stranded_job_set_failed_and_discord_alert_fires(self):
+        """OctoPrint idle, no filename match, job past freshness → failed + alert."""
+        job, printer, db = self._setup_job_and_printer()
+        octoprint = MagicMock()
+        octoprint.get_job_state.return_value = _job_state(
+            state="Operational", filename=None, completion=None
+        )
+
+        with patch("fuv3dprint.reconciler.discord_alerts") as mock_discord:
+            reconcile_printing_jobs(db, octoprint)
+
+        db.mark_job_failed_stranded.assert_called_once_with(job["id"], printer["id"])
+        mock_discord.post.assert_called_once()
+        alert_text = mock_discord.post.call_args[0][0]
+        assert "auto-failed" in alert_text.lower() or "stranded" in alert_text.lower()
+
+    def test_stranded_job_with_wrong_filename_set_failed(self):
+        """OctoPrint ran a different job on this printer — our job never started."""
+        job, printer, db = self._setup_job_and_printer()
+        octoprint = MagicMock()
+        octoprint.get_job_state.return_value = _job_state(
+            state="Operational",
+            filename="manual_upload.gcode",  # not our platejob_ file
+            completion=100.0,
+        )
+
+        with patch("fuv3dprint.reconciler.discord_alerts"):
+            reconcile_printing_jobs(db, octoprint)
+
+        db.mark_job_failed_stranded.assert_called_once_with(job["id"], printer["id"])
+
+    def test_interrupted_print_set_failed(self):
+        """Our filename but <100% completion → print was stopped mid-way."""
+        job, printer, db = self._setup_job_and_printer()
+        octoprint = MagicMock()
+        octoprint.get_job_state.return_value = _job_state(
+            state="Operational",
+            filename=f"platejob_{job['id']}.gcode",
+            completion=47.0,  # never reached 100%
+        )
+
+        with patch("fuv3dprint.reconciler.discord_alerts"):
+            reconcile_printing_jobs(db, octoprint)
+
+        db.mark_job_failed_stranded.assert_called_once_with(job["id"], printer["id"])
+        db.advance_to_awaiting_bed_clear.assert_not_called()
+
+    def test_fresh_job_not_stranded(self):
+        """Job only seconds old must not be stranded even if OctoPrint shows idle."""
+        job, printer, db = self._setup_job_and_printer(started_ago_secs=5)
+        octoprint = MagicMock()
+        octoprint.get_job_state.return_value = _job_state(
+            state="Operational", filename=None, completion=None
+        )
+
+        with patch("fuv3dprint.reconciler.discord_alerts") as mock_discord:
+            reconcile_printing_jobs(db, octoprint)
+
+        db.mark_job_failed_stranded.assert_not_called()
+        octoprint.get_job_state.assert_not_called()
+        mock_discord.post.assert_not_called()
+
+    def test_null_printing_started_at_is_judged_not_skipped(self):
+        """A job with no printing_started_at timestamp is old enough to judge."""
+        job = _job(started_ago_secs=0)
+        job["printing_started_at"] = None  # stamp was never written (crashed before stamp)
+        printer = _printer(printer_id=job["assigned_printer_id"], status="printing")
+        db = _mock_db()
+        db.get_printing_plate_jobs.return_value = [job]
+        db.get_printer.return_value = printer
+
+        octoprint = MagicMock()
+        octoprint.get_job_state.return_value = _job_state(
+            state="Operational", filename=None, completion=None
+        )
+
+        with patch("fuv3dprint.reconciler.discord_alerts"):
+            reconcile_printing_jobs(db, octoprint)
+
+        # Should be judged (not skipped) and stranded
+        db.mark_job_failed_stranded.assert_called_once()
+
+    def test_stranded_job_never_advances_to_awaiting_bed_clear(self):
+        job, printer, db = self._setup_job_and_printer()
+        octoprint = MagicMock()
+        octoprint.get_job_state.return_value = _job_state(
+            state="Operational", filename=None, completion=None
+        )
+
+        with patch("fuv3dprint.reconciler.discord_alerts"):
+            reconcile_printing_jobs(db, octoprint)
+
+        db.advance_to_awaiting_bed_clear.assert_not_called()
+
+    def test_paused_state_not_stranded_yet(self):
+        """A Paused printer is not yet handled — skip this cycle."""
+        job, printer, db = self._setup_job_and_printer()
+        octoprint = MagicMock()
+        octoprint.get_job_state.return_value = _job_state(
+            state="Paused",
+            filename=f"platejob_{job['id']}.gcode",
+            completion=30.0,
+        )
+
+        with patch("fuv3dprint.reconciler.discord_alerts") as mock_discord:
+            reconcile_printing_jobs(db, octoprint)
+
+        db.mark_job_failed_stranded.assert_not_called()
+        mock_discord.post.assert_not_called()

@@ -133,6 +133,20 @@ class DB:
         )
         return result.data[0] if result.data else None
 
+    def mark_job_failed_stranded(self, job_id: str, printer_id: str) -> None:
+        """Fail a stranded job and release the printer back to available.
+
+        A stranded job never actually printed, so the bed is empty and the
+        printer can accept new work immediately. Two writes in sequence; the
+        printer is freed last so it isn't grabbed before the job is failed.
+        """
+        self._client.table("plate_jobs").update({"status": "failed"}).eq(
+            "id", job_id
+        ).execute()
+        self._client.table("printers").update(
+            {"status": "available", "reserved_for_submission_id": None}
+        ).eq("id", printer_id).execute()
+
     def advance_to_awaiting_bed_clear(
         self, job_id: str, submission_id: str, printer_id: str
     ) -> None:

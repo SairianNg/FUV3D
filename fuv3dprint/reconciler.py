@@ -4,10 +4,12 @@ Step 2 implements the healthy cases:
   - OctoPrint printing + filename matches → leave alone
   - OctoPrint idle + filename matches at 100% → advance to awaiting_bed_clear
 
-Crash recovery (stranded job → failed, recovered completion detection on
-restart) is added in steps 3 and 4. The filename-match advance-to-
-awaiting_bed_clear implemented here naturally covers step 4's "finished
-while worker was dead" case as well — the same code path fires on restart.
+Step 3 adds Crash Moment 1 (strand-and-surface bias):
+  - OctoPrint idle + filename does NOT match (or job was interrupted) → failed + alert
+  - Fresh job (within PRINTING_FRESHNESS_SECS) → skip, re-check next cycle
+
+The filename-match advance-to-awaiting_bed_clear from step 2 also covers
+step 4's "finished while worker was dead" — same branch, no extra code.
 """
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from .config import PRINTING_FRESHNESS_SECS
+from . import discord_alerts
 
 log = logging.getLogger(__name__)
 
@@ -60,18 +63,40 @@ def _reconcile_one(db, octoprint, job: dict, printer: dict) -> None:
         and state.filename == expected_filename
         and _is_complete(state)
     ):
-        # Print finished (either just now, or while worker was down).
+        # Print finished (either just now, or while worker was dead — same branch).
         db.advance_to_awaiting_bed_clear(job["id"], job["submission_id"], printer["id"])
         log.info("Job %s → awaiting_bed_clear (print complete)", job["id"])
         return
 
-    # All other divergences (stranded job, no-match idle, etc.) are handled
-    # in steps 3 and 4.
+    if state.is_operational:
+        # OctoPrint is idle but the job did not complete correctly.
+        # Either the job never started (Crash Moment 1 — worker marked it
+        # 'printing' then died before sending G-code), or the print was
+        # interrupted. Per strand-and-surface bias (ADR 0007): fail + alert,
+        # never silently retry.
+        _strand_and_surface(db, job, printer)
+        return
+
+    # Non-operational, non-printing states (Paused, Error, Offline, etc.):
+    # not yet specified — skip this cycle.
 
 
 # ------------------------------------------------------------------
 # Helpers
 # ------------------------------------------------------------------
+
+
+def _strand_and_surface(db, job: dict, printer: dict) -> None:
+    """Fail a stranded job and alert TAs via Discord (ADR 0007)."""
+    db.mark_job_failed_stranded(job["id"], printer["id"])
+    msg = (
+        f"⚠️ Stranded job auto-failed\n"
+        f"Plate Job `{job['id'][:8]}…` was `printing` in Supabase but "
+        f"OctoPrint (printer `{printer['id'][:8]}…`) shows no matching completed job.\n"
+        f"The bed should be empty. Job set to `failed`; student will need to resubmit."
+    )
+    discord_alerts.post(msg)
+    log.warning("Stranded job %s auto-failed on printer %s", job["id"], printer["id"])
 
 
 def _is_fresh(job: dict) -> bool:
