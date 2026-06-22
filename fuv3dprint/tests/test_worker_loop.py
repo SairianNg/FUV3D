@@ -477,3 +477,131 @@ class TestStrandedJobDetection:
 
         db.mark_job_failed_stranded.assert_not_called()
         mock_discord.post.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Step 4: Crash recovery — finished while worker was dead
+#
+# The implementation (is_operational + filename match + 100% → awaiting_bed_clear)
+# was written in step 2 and is the SAME branch that fires both for a live
+# completion and for a "finished while the worker was dead" restart scenario.
+# These tests explicitly verify:
+#   (a) the recovered-completion path advances correctly on restart, and
+#   (b) both crash moments start with identical Supabase state and are
+#       correctly told apart purely by OctoPrint's last-job filename.
+# ---------------------------------------------------------------------------
+
+
+class TestRecoveredCompletion:
+    """Crash Moment 2: print finished while worker was dead (ADR 0007)."""
+
+    def _printing_job_on_restart(self) -> tuple[dict, dict]:
+        """A job the worker finds in 'printing' after restarting.
+
+        Both crash moments produce this identical Supabase state.
+        The only thing that tells them apart is OctoPrint's last-job report.
+        """
+        job = _job(started_ago_secs=600)  # was printing for 10 min before crash
+        printer = _printer(printer_id=job["assigned_printer_id"], status="printing")
+        return job, printer
+
+    def test_completed_while_dead_advances_to_awaiting_bed_clear(self):
+        """OctoPrint idle + filename matches at 100% → awaiting_bed_clear, not failed."""
+        job, printer = self._printing_job_on_restart()
+        db = _mock_db()
+        db.get_printing_plate_jobs.return_value = [job]
+        db.get_printer.return_value = printer
+
+        octoprint = MagicMock()
+        octoprint.get_job_state.return_value = _job_state(
+            state="Operational",
+            filename=f"platejob_{job['id']}.gcode",
+            completion=100.0,
+        )
+
+        with patch("fuv3dprint.reconciler.discord_alerts"):
+            reconcile_printing_jobs(db, octoprint)
+
+        db.advance_to_awaiting_bed_clear.assert_called_once_with(
+            job["id"], job["submission_id"], printer["id"]
+        )
+        db.mark_job_failed_stranded.assert_not_called()
+
+    def test_strand_and_recovery_told_apart_by_filename_match(self):
+        """Same Supabase state, same OctoPrint printer-state — only filename differs."""
+        job, printer = self._printing_job_on_restart()
+        db_strand = _mock_db()
+        db_strand.get_printing_plate_jobs.return_value = [job]
+        db_strand.get_printer.return_value = printer
+
+        db_recovered = _mock_db()
+        db_recovered.get_printing_plate_jobs.return_value = [job]
+        db_recovered.get_printer.return_value = printer
+
+        octoprint_strand = MagicMock()
+        octoprint_strand.get_job_state.return_value = _job_state(
+            state="Operational",
+            filename="some_other_job.gcode",  # doesn't match → strand
+            completion=100.0,
+        )
+
+        octoprint_recovered = MagicMock()
+        octoprint_recovered.get_job_state.return_value = _job_state(
+            state="Operational",
+            filename=f"platejob_{job['id']}.gcode",  # matches → recovered
+            completion=100.0,
+        )
+
+        with patch("fuv3dprint.reconciler.discord_alerts"):
+            reconcile_printing_jobs(db_strand, octoprint_strand)
+            reconcile_printing_jobs(db_recovered, octoprint_recovered)
+
+        # Strand: job failed, no advance
+        db_strand.mark_job_failed_stranded.assert_called_once_with(job["id"], printer["id"])
+        db_strand.advance_to_awaiting_bed_clear.assert_not_called()
+
+        # Recovery: job advances, not failed
+        db_recovered.advance_to_awaiting_bed_clear.assert_called_once_with(
+            job["id"], job["submission_id"], printer["id"]
+        )
+        db_recovered.mark_job_failed_stranded.assert_not_called()
+
+    def test_recovery_does_not_fire_discord_alert(self):
+        """A genuine completion (Moment 2) must not trigger a strand alert."""
+        job, printer = self._printing_job_on_restart()
+        db = _mock_db()
+        db.get_printing_plate_jobs.return_value = [job]
+        db.get_printer.return_value = printer
+
+        octoprint = MagicMock()
+        octoprint.get_job_state.return_value = _job_state(
+            state="Operational",
+            filename=f"platejob_{job['id']}.gcode",
+            completion=100.0,
+        )
+
+        with patch("fuv3dprint.reconciler.discord_alerts") as mock_discord:
+            reconcile_printing_jobs(db, octoprint)
+
+        mock_discord.post.assert_not_called()
+
+    def test_fresh_recovered_job_is_skipped_this_cycle(self):
+        """Even a real completion must wait past the freshness window before advancing."""
+        job = _job(started_ago_secs=10)  # only 10 seconds old
+        printer = _printer(printer_id=job["assigned_printer_id"], status="printing")
+        db = _mock_db()
+        db.get_printing_plate_jobs.return_value = [job]
+        db.get_printer.return_value = printer
+
+        octoprint = MagicMock()
+        octoprint.get_job_state.return_value = _job_state(
+            state="Operational",
+            filename=f"platejob_{job['id']}.gcode",
+            completion=100.0,
+        )
+
+        with patch("fuv3dprint.reconciler.discord_alerts"):
+            reconcile_printing_jobs(db, octoprint)
+
+        db.advance_to_awaiting_bed_clear.assert_not_called()
+        db.mark_job_failed_stranded.assert_not_called()
