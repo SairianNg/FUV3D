@@ -43,7 +43,44 @@ Commit: 65a5b52
 
 ---
 
-## Step 2: Poll loop, healthy path [TODO]
+## Step 2: Poll loop, healthy path [DONE]
+Date: 2026-06-22
+
+Files created:
+  fuv3dprint/octoprint_client.py  — thin OctoPrint HTTP client (poll-only, ADR 0005)
+  fuv3dprint/reconciler.py        — reconcile_printing_jobs() healthy cases
+  fuv3dprint/assigner.py          — assign_queued_jobs(), within_operating_hours()
+  fuv3dprint/worker.py            — _one_cycle(), run() main poll loop
+  fuv3dprint/db.py                — extended with reconciliation + assignment DB ops
+  fuv3dprint/tests/test_worker_loop.py — 22 tests
+
+What was built:
+  OctoPrintClient.get_job_state() polls /api/job (no webhook receiver built).
+  reconcile_printing_jobs() covers healthy cases:
+    - Printing + filename matches → leave alone
+    - Operational + filename matches + 100% → advance to awaiting_bed_clear
+      (this branch naturally handles step 4's completed-while-dead case too)
+    - Fresh job (<60s) → skip, re-check next cycle
+    - OctoPrint unreachable → skip, try next cycle
+  assign_queued_jobs() respects operating hours, checks filament match,
+    uses reserved printer for subsequent plates of same submission,
+    stamps printing_started_at via mark_job_printing().
+  _one_cycle() enforces reconcile → sweep-stub → assign → slice order.
+  Heartbeat written every cycle.
+
+Done-when criteria satisfied:
+  [x] Queued job with earlier siblings done gets assigned and starts printing
+  [x] Finished print moves to awaiting_bed_clear
+  [x] No new job starts outside 7am–11pm
+  [x] Running print is never interrupted
+  [x] State comes from polling OctoPrint; no webhook receiver
+
+Tests: 22 new, 34 total passed
+
+Commit: 7ff8b7f
+
+---
+
 ## Step 3: Crash recovery — stranded jobs [TODO]
 ## Step 4: Crash recovery — finished while worker was dead [TODO]
 ## Step 5: 7am sweep + startup ordering [TODO]
