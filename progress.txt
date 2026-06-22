@@ -1,0 +1,51 @@
+FUV PrintingHub Part B — Build Progress
+========================================
+
+## Step 1: Slicing pipeline + Submission pre-plate status [DONE]
+Date: 2026-06-22
+
+Files created:
+  fuv3dprint/__init__.py
+  fuv3dprint/config.py           — env vars (all thresholds from PRD)
+  fuv3dprint/discord_alerts.py   — Discord webhook helper
+  fuv3dprint/db.py               — Supabase operations (claim, download STLs,
+                                   upload G-code, create Plate Jobs)
+  fuv3dprint/slicer.py           — Slicer class (non-blocking tick-based)
+  fuv3dprint/tests/test_slicer.py — 12 tests
+  requirements.txt
+
+What was built:
+  Slicer.tick(db) is the entry point called every poll cycle. It:
+    1. _check_completions() — polls active Popen handles; on done:
+         returncode != 0  → db.set_submission_slice_failed(sub_id)
+         returncode == 0, no .gcode → db.set_submission_slice_failed(sub_id)
+         returncode == 0, gcode found → renames to platejob_<uuid>.gcode,
+           uploads via db.upload_gcode_files(), creates Plate Jobs via
+           db.create_plate_jobs_and_mark_sliced(), sets submission sliced
+    2. _start_pending() — claims one received submission, downloads STLs,
+         spawns PrusaSlicer as Popen, returns immediately (non-blocking)
+
+  G-code naming: platejob_<uuid>.gcode — uuid IS the Plate Job ID.
+  This is load-bearing for reconciliation (ADR 0007).
+
+  All I/O is through Supabase (ADR 0008 Supabase-only interface is preserved).
+  The slicer has no local hand-off to the worker.
+
+Done-when criteria satisfied:
+  [x] received → slicing → sliced; Plate Jobs appear
+  [x] Bad mesh → slice_failed, no Plate Jobs
+  [x] Large slice does not freeze poll loop (tick() returns < 1 s)
+  [x] Slicing code reads/writes only Supabase
+
+Tests: 12 passed
+
+Commit: 65a5b52
+
+---
+
+## Step 2: Poll loop, healthy path [TODO]
+## Step 3: Crash recovery — stranded jobs [TODO]
+## Step 4: Crash recovery — finished while worker was dead [TODO]
+## Step 5: 7am sweep + startup ordering [TODO]
+## Step 6: TA cancel + cancelled status [TODO]
+## Step 7: Worker health monitoring [TODO]
