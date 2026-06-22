@@ -116,8 +116,35 @@ Commit: b63cad5
 
 ---
 
-## Step 4: Crash recovery — finished while worker was dead [TODO]
-## Step 4: Crash recovery — finished while worker was dead [TODO]
+## Step 4: Crash recovery — finished while worker was dead [DONE]
+Date: 2026-06-23
+
+Files changed:
+  fuv3dprint/tests/test_worker_loop.py — 4 new tests in TestRecoveredCompletion
+
+What was built:
+  No new implementation needed. The is_operational + filename match + 100%
+  → awaiting_bed_clear branch (written in step 2) fires identically for live
+  completions and for jobs that finished while the worker was dead.
+
+  Step 4 contributes the explicit verification tests:
+    - test_completed_while_dead_advances_to_awaiting_bed_clear
+    - test_strand_and_recovery_told_apart_by_filename_match (key test:
+        same job dict, same Supabase state — only OctoPrint filename differs;
+        no match → failed, match → awaiting_bed_clear)
+    - test_recovery_does_not_fire_discord_alert
+    - test_fresh_recovered_job_is_skipped_this_cycle
+
+Done-when criteria satisfied:
+  [x] Finished-while-dead job moves to awaiting_bed_clear, not failed
+  [x] Strand and recovery told apart by filename match alone
+
+Tests: 4 new, 45 total passed
+
+Commit: d002912
+
+---
+
 ## Step 5: 7am sweep + startup ordering [TODO]
 ## Step 6: TA cancel + cancelled status [TODO]
 ## Step 7: Worker health monitoring [TODO]
