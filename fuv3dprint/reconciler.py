@@ -27,6 +27,47 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def reconcile_cancelled_printing_jobs(db, octoprint) -> None:
+    """Handle mid-print TA cancels (ADR 0006).
+
+    A TA writes 'cancelled' directly to a Plate Job in Supabase while it is
+    mid-print. The worker detects this by finding cancelled jobs whose printer
+    is still in 'printing' state, stops OctoPrint, routes the printer through
+    the bed-clear gate (plastic is on the bed), and cancels queued siblings.
+    """
+    jobs = db.get_cancelled_jobs_with_assigned_printer()
+    for job in jobs:
+        printer = db.get_printer(job["assigned_printer_id"])
+        if printer is None:
+            log.warning("Cancelled job %s has no printer record — skipping", job["id"])
+            continue
+        if printer["status"] != "printing":
+            continue  # already handled (printer routed to bed-clear or freed)
+        _handle_mid_print_cancel(db, octoprint, job, printer)
+
+
+def _handle_mid_print_cancel(db, octoprint, job: dict, printer: dict) -> None:
+    """Stop OctoPrint, cancel siblings, route printer to bed-clear gate (ADR 0006)."""
+    try:
+        octoprint.cancel_print(printer["octoprint_url"], printer["octoprint_api_key"])
+    except Exception:
+        log.warning(
+            "OctoPrint unreachable for printer %s during TA cancel of job %s — skipping this cycle",
+            printer["id"],
+            job["id"],
+        )
+        return
+
+    db.handle_cancelled_mid_print_job(job["id"], job["submission_id"], printer["id"])
+    msg = (
+        f"🛑 TA cancel processed — bed needs clearing\n"
+        f"Job `{job['id'][:8]}…` cancelled mid-print on printer `{printer['id'][:8]}…`. "
+        f"OctoPrint stopped. Un-started siblings cancelled."
+    )
+    discord_alerts.post(msg)
+    log.info("TA cancel handled: job %s on printer %s", job["id"], printer["id"])
+
+
 def reconcile_printing_jobs(db, octoprint) -> None:
     """Audit every Supabase-printing job against OctoPrint ground truth."""
     jobs = db.get_printing_plate_jobs()

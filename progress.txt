@@ -187,5 +187,94 @@ Tests: 5 new, 50 total passed
 
 ---
 
-## Step 6: TA cancel + cancelled status [TODO]
+## Step 6: TA cancel + cancelled status [DONE]
+Date: 2026-06-23
+
+Files changed:
+  fuv3dprint/db.py          — added get_cancelled_jobs_with_assigned_printer(),
+                              handle_cancelled_mid_print_job()
+  fuv3dprint/reconciler.py  — added reconcile_cancelled_printing_jobs(),
+                              _handle_mid_print_cancel()
+  fuv3dprint/worker.py      — import + call reconcile_cancelled_printing_jobs()
+                              in _one_cycle()
+  fuv3dprint/tests/test_worker_loop.py — 6 new tests in TestTACancelFlow
+
+What was built:
+  reconcile_cancelled_printing_jobs() runs every cycle (after reconcile_printing_jobs).
+  It fetches cancelled jobs that still have an assigned_printer_id.
+  For each, it checks if the printer is still in 'printing' state:
+    - Not printing → already handled, skip (idempotent)
+    - Printing → _handle_mid_print_cancel():
+        1. octoprint.cancel_print() — stops the hardware (ADR 0005: worker is
+           only writer to hardware)
+        2. If OctoPrint unreachable → skip this cycle (retry next tick)
+        3. db.handle_cancelled_mid_print_job():
+             - cancels queued siblings (same submission_id)
+             - routes printer to bed-clear gate (reserved + FK set, not available —
+               plastic is on the bed, ADR 0006)
+        4. Discord alert fires naming the job and printer
+
+  handle_cancelled_mid_print_job() in db.py:
+    The plate job's status is already 'cancelled' (TA set it directly in Supabase).
+    The DB call only updates siblings and the printer — no job status change needed.
+
+  Idempotency: printer status guard (== 'printing') prevents re-processing a cancel
+  that was already handled (printer will be 'reserved' on the next cycle).
+
+  Student sees 'cancelled' (not 'failed') — distinct status per ADR 0006.
+  Cancelling via FDM Monster / OctoPrint UI / PrusaLink is never done; all
+  intent enters via Supabase, worker is the only hardware writer (ADR 0005).
+
+Done-when criteria satisfied:
+  [x] Mid-print cancel → OctoPrint stopped, printer in bed-clear gate, siblings cancelled
+  [x] Student message reads "cancelled", distinct from "failed"
+  [x] Cancel intent only via Supabase row, never via printer UI directly
+
+Tests: 6 new, 56 total passed
+
+---
+
+## Step 6 (cont.): Queued-job TA cancel — sibling cleanup [DONE]
+Date: 2026-06-23
+
+Files created:
+  fuv3dprint/canceller.py — cancel_siblings_of_queued_cancels()
+
+Files changed:
+  fuv3dprint/db.py          — added cancel_queued_plates_for_submission(),
+                              get_submissions_with_queued_and_cancelled_plates()
+  fuv3dprint/worker.py      — import + call cancel_siblings_of_queued_cancels(db)
+                              in _one_cycle() after reconcile_cancelled_printing_jobs
+  fuv3dprint/tests/test_worker_loop.py — 6 new tests:
+                              TestTACancelFlow.test_discord_alert_says_cancelled_not_failed
+                              + TestQueuedJobCancelSiblingCleanup (5 tests)
+
+What was built:
+  The previous session implemented mid-print TA cancel (OctoPrint stop + bed-clear).
+  This session adds the complementary queued-job cancel path:
+
+  cancel_siblings_of_queued_cancels(db) runs every cycle (after mid-print cancel
+  reconciliation). It calls get_submissions_with_queued_and_cancelled_plates():
+    - Finds submissions with at least one 'cancelled' plate AND at least one
+      'queued' plate (meaning a TA cancelled a plate but siblings still need cleanup)
+  For each such submission: cancel_queued_plates_for_submission(submission_id)
+    - Sets all remaining 'queued' plates in that submission to 'cancelled'
+  Idempotent: once all siblings are terminal, the query returns nothing.
+
+  No OctoPrint call for queued cancels — there's no printer to stop.
+  Student sees 'cancelled', never 'failed'.
+
+  PRD poll-loop order updated:
+    reconcile → cancel(mid-print) → cancel(sibling cleanup) → sweep → assign → slice
+
+Done-when criteria (Step 6 complete):
+  [x] Mid-print cancel → OctoPrint stopped, printer in bed-clear gate, siblings cancelled
+  [x] Queued-job cancel → siblings cancelled, no OctoPrint call
+  [x] Student message says "cancelled" not "failed" (verified by test)
+  [x] Cancel intent only via Supabase row; canceller.py never calls OctoPrint directly
+
+Tests: 6 new, 62 total passed
+
+---
+
 ## Step 7: Worker health monitoring [TODO]

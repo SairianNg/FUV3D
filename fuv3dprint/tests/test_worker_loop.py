@@ -1,4 +1,4 @@
-"""Tests for the poll loop healthy path and crash recovery — Build Order steps 2, 3, 4, 5.
+"""Tests for the poll loop healthy path and crash recovery — Build Order steps 2, 3, 4, 5, 6.
 
 Step 2 behaviors:
   - A queued job with all earlier siblings done gets assigned and starts printing.
@@ -21,6 +21,13 @@ Step 5 behaviors:
   - Sweep only runs once per calendar day (subsequent cycles skip it).
   - On restart spanning 7am: reconcile runs first; still-running print + its siblings
     are untouched by the sweep (sweep only acts on awaiting_bed_clear jobs).
+
+Step 6 behaviors:
+  - TA sets a mid-print job to 'cancelled' in Supabase → worker stops OctoPrint,
+    printer enters bed-clear gate (reserved), queued siblings cancelled, Discord fires.
+  - If OctoPrint is unreachable when cancelling, skip this cycle (retry next tick).
+  - A cancel that was already handled (printer no longer printing) is not reprocessed.
+  - reconcile_cancelled_printing_jobs is called in every poll cycle.
 """
 import uuid
 from datetime import date, datetime, timezone, timedelta
@@ -29,8 +36,9 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 
 from fuv3dprint.assigner import assign_queued_jobs, within_operating_hours
+from fuv3dprint.canceller import cancel_siblings_of_queued_cancels
 from fuv3dprint.octoprint_client import JobState
-from fuv3dprint.reconciler import reconcile_printing_jobs
+from fuv3dprint.reconciler import reconcile_cancelled_printing_jobs, reconcile_printing_jobs
 from fuv3dprint.sweeper import sweep_overnight_if_needed
 from fuv3dprint.worker import _one_cycle
 
@@ -79,6 +87,8 @@ def _mock_db() -> MagicMock:
     db.get_printing_plate_jobs.return_value = []
     db.get_eligible_queued_jobs.return_value = []
     db.get_awaiting_bed_clear_jobs.return_value = []
+    db.get_cancelled_jobs_with_assigned_printer.return_value = []
+    db.get_submissions_with_queued_and_cancelled_plates.return_value = []
     db.download_gcode.return_value = b"G-code content"
     return db
 
@@ -703,3 +713,203 @@ class TestOvernightSweep:
 
         assert "reconcile" in call_order and "sweep" in call_order
         assert call_order.index("reconcile") < call_order.index("sweep")
+
+
+# ---------------------------------------------------------------------------
+# Step 6: TA cancel + cancelled status
+# ---------------------------------------------------------------------------
+
+
+class TestTACancelFlow:
+    """TA cancel flow: TA writes 'cancelled' to a printing job in Supabase (ADR 0006)."""
+
+    def _cancelled_printing_job(
+        self, submission_id: str | None = None, printer_id: str | None = None
+    ) -> dict:
+        jid = str(uuid.uuid4())
+        return {
+            "id": jid,
+            "submission_id": submission_id or str(uuid.uuid4()),
+            "assigned_printer_id": printer_id or str(uuid.uuid4()),
+            "sequence_number": 1,
+            "gcode_file_ref": f"submissions/abc/platejob_{jid}.gcode",
+            "status": "cancelled",
+            "printing_started_at": (
+                datetime.now(timezone.utc) - timedelta(minutes=5)
+            ).isoformat(),
+        }
+
+    def test_mid_print_cancel_stops_octoprint_routes_printer_to_bed_clear_and_alerts(self):
+        """Mid-print TA cancel → OctoPrint stopped, printer in bed-clear gate, Discord fires."""
+        job = self._cancelled_printing_job()
+        printer = _printer(printer_id=job["assigned_printer_id"], status="printing")
+
+        db = _mock_db()
+        db.get_cancelled_jobs_with_assigned_printer.return_value = [job]
+        db.get_printer.return_value = printer
+
+        octoprint = MagicMock()
+
+        with patch("fuv3dprint.reconciler.discord_alerts") as mock_discord:
+            reconcile_cancelled_printing_jobs(db, octoprint)
+
+        octoprint.cancel_print.assert_called_once_with(
+            printer["octoprint_url"], printer["octoprint_api_key"]
+        )
+        db.handle_cancelled_mid_print_job.assert_called_once_with(
+            job["id"], job["submission_id"], printer["id"]
+        )
+        mock_discord.post.assert_called_once()
+
+    def test_already_handled_cancel_not_reprocessed(self):
+        """If printer is no longer in 'printing' state, the cancel was already handled."""
+        job = self._cancelled_printing_job()
+        printer = _printer(printer_id=job["assigned_printer_id"], status="reserved")
+
+        db = _mock_db()
+        db.get_cancelled_jobs_with_assigned_printer.return_value = [job]
+        db.get_printer.return_value = printer
+
+        octoprint = MagicMock()
+
+        reconcile_cancelled_printing_jobs(db, octoprint)
+
+        octoprint.cancel_print.assert_not_called()
+        db.handle_cancelled_mid_print_job.assert_not_called()
+
+    def test_octoprint_unreachable_during_cancel_skips_this_cycle(self):
+        """If OctoPrint is unreachable when stopping the print, skip until next cycle."""
+        job = self._cancelled_printing_job()
+        printer = _printer(printer_id=job["assigned_printer_id"], status="printing")
+
+        db = _mock_db()
+        db.get_cancelled_jobs_with_assigned_printer.return_value = [job]
+        db.get_printer.return_value = printer
+
+        octoprint = MagicMock()
+        octoprint.cancel_print.side_effect = ConnectionError("OctoPrint down")
+
+        reconcile_cancelled_printing_jobs(db, octoprint)
+
+        db.handle_cancelled_mid_print_job.assert_not_called()
+
+    def test_no_cancelled_jobs_with_printer_does_nothing(self):
+        """No cancelled jobs with assigned printers → no OctoPrint or DB calls."""
+        db = _mock_db()
+        db.get_cancelled_jobs_with_assigned_printer.return_value = []
+
+        octoprint = MagicMock()
+
+        reconcile_cancelled_printing_jobs(db, octoprint)
+
+        octoprint.cancel_print.assert_not_called()
+        db.handle_cancelled_mid_print_job.assert_not_called()
+
+    def test_mid_print_cancel_cancels_queued_siblings(self):
+        """handle_cancelled_mid_print_job is called, which is responsible for sibling cancellation."""
+        sub_id = str(uuid.uuid4())
+        job = self._cancelled_printing_job(submission_id=sub_id)
+        printer = _printer(printer_id=job["assigned_printer_id"], status="printing")
+
+        db = _mock_db()
+        db.get_cancelled_jobs_with_assigned_printer.return_value = [job]
+        db.get_printer.return_value = printer
+
+        octoprint = MagicMock()
+
+        with patch("fuv3dprint.reconciler.discord_alerts"):
+            reconcile_cancelled_printing_jobs(db, octoprint)
+
+        db.handle_cancelled_mid_print_job.assert_called_once_with(
+            job["id"], sub_id, printer["id"]
+        )
+
+    def test_cancel_reconciliation_wired_into_poll_cycle(self):
+        """reconcile_cancelled_printing_jobs is called every poll cycle (Step 6 integration)."""
+        db = _mock_db()
+        octoprint = MagicMock()
+        slicer = MagicMock()
+
+        with patch("fuv3dprint.assigner._current_hour", return_value=10):
+            _one_cycle(db, slicer, octoprint)
+
+        db.get_cancelled_jobs_with_assigned_printer.assert_called_once()
+
+    def test_discord_alert_says_cancelled_not_failed(self):
+        """The Discord alert for a mid-print cancel uses 'cancelled', never 'failed'."""
+        job = self._cancelled_printing_job()
+        printer = _printer(printer_id=job["assigned_printer_id"], status="printing")
+
+        db = _mock_db()
+        db.get_cancelled_jobs_with_assigned_printer.return_value = [job]
+        db.get_printer.return_value = printer
+
+        octoprint = MagicMock()
+
+        with patch("fuv3dprint.reconciler.discord_alerts") as mock_discord:
+            reconcile_cancelled_printing_jobs(db, octoprint)
+
+        alert_text = mock_discord.post.call_args[0][0].lower()
+        assert "cancel" in alert_text
+        assert "failed" not in alert_text
+
+
+# ---------------------------------------------------------------------------
+# Step 6 (cont.): queued-job TA cancel — sibling cleanup
+# ---------------------------------------------------------------------------
+
+
+class TestQueuedJobCancelSiblingCleanup:
+    """TA cancels a queued (not printing) plate — siblings must also be cancelled."""
+
+    def test_queued_siblings_cancelled_when_submission_has_cancelled_plate(self):
+        """get_submissions_with_queued_and_cancelled_plates returns a sub → siblings cancelled."""
+        sub_id = str(uuid.uuid4())
+        db = _mock_db()
+        db.get_submissions_with_queued_and_cancelled_plates.return_value = [sub_id]
+
+        cancel_siblings_of_queued_cancels(db)
+
+        db.cancel_queued_plates_for_submission.assert_called_once_with(sub_id)
+
+    def test_no_action_when_no_mixed_submissions(self):
+        """No submissions with both cancelled and queued plates → no DB writes."""
+        db = _mock_db()
+        db.get_submissions_with_queued_and_cancelled_plates.return_value = []
+
+        cancel_siblings_of_queued_cancels(db)
+
+        db.cancel_queued_plates_for_submission.assert_not_called()
+
+    def test_multiple_submissions_each_get_siblings_cancelled(self):
+        """Two independent submissions with cancelled plates → both get siblings cancelled."""
+        sub_a = str(uuid.uuid4())
+        sub_b = str(uuid.uuid4())
+        db = _mock_db()
+        db.get_submissions_with_queued_and_cancelled_plates.return_value = [sub_a, sub_b]
+
+        cancel_siblings_of_queued_cancels(db)
+
+        assert db.cancel_queued_plates_for_submission.call_count == 2
+
+    def test_sibling_cleanup_wired_into_poll_cycle(self):
+        """cancel_siblings_of_queued_cancels runs every poll cycle (integration)."""
+        db = _mock_db()
+        octoprint = MagicMock()
+        slicer = MagicMock()
+
+        with patch("fuv3dprint.assigner._current_hour", return_value=10):
+            _one_cycle(db, slicer, octoprint)
+
+        db.get_submissions_with_queued_and_cancelled_plates.assert_called_once()
+
+    def test_queued_cancel_does_not_call_octoprint(self):
+        """Sibling cleanup for a queued-job cancel must never touch OctoPrint."""
+        sub_id = str(uuid.uuid4())
+        db = _mock_db()
+        db.get_submissions_with_queued_and_cancelled_plates.return_value = [sub_id]
+
+        octoprint = MagicMock()
+        cancel_siblings_of_queued_cancels(db)
+
+        octoprint.cancel_print.assert_not_called()

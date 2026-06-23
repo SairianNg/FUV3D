@@ -287,6 +287,78 @@ class DB:
         ).eq("id", printer_id).execute()
 
     # ------------------------------------------------------------------
+    # TA cancel (ADR 0006)
+    # ------------------------------------------------------------------
+
+    def get_cancelled_jobs_with_assigned_printer(self) -> list[dict]:
+        """Cancelled jobs that still have an assigned printer.
+
+        Used to detect mid-print TA cancels: the TA sets a printing job to
+        'cancelled' in Supabase; the printer remains in 'printing' state until
+        the worker stops OctoPrint and routes it through the bed-clear gate.
+        """
+        return (
+            self._client.table("plate_jobs")
+            .select("*")
+            .eq("status", "cancelled")
+            .not_.is_("assigned_printer_id", "null")
+            .execute()
+            .data
+        )
+
+    def handle_cancelled_mid_print_job(
+        self, job_id: str, submission_id: str, printer_id: str
+    ) -> None:
+        """After OctoPrint is stopped for a TA cancel: cancel siblings and route printer to bed-clear gate.
+
+        The plate job is already 'cancelled' (the TA wrote it directly).
+        We only need to cancel queued siblings and put the printer in the
+        bed-clear gate — there is physical plastic on the bed (ADR 0006).
+        """
+        self._client.table("plate_jobs").update({"status": "cancelled"}).eq(
+            "submission_id", submission_id
+        ).eq("status", "queued").execute()
+        self._client.table("printers").update(
+            {"status": "reserved", "reserved_for_submission_id": submission_id}
+        ).eq("id", printer_id).execute()
+
+    def cancel_queued_plates_for_submission(self, submission_id: str) -> None:
+        """Cancel all queued plate jobs for a submission.
+
+        Used for queued-job TA cancels: no OctoPrint action needed, but later
+        plates of the same submission must not be assigned (ADR 0006). Idempotent.
+        """
+        self._client.table("plate_jobs").update({"status": "cancelled"}).eq(
+            "submission_id", submission_id
+        ).eq("status", "queued").execute()
+
+    def get_submissions_with_queued_and_cancelled_plates(self) -> list[str]:
+        """Submission IDs that have both a cancelled plate and still-queued plates.
+
+        Used to catch queued-job TA cancels where the TA cancelled one plate
+        but queued siblings still exist and must not print (ADR 0006).
+        """
+        cancelled = (
+            self._client.table("plate_jobs")
+            .select("submission_id")
+            .eq("status", "cancelled")
+            .execute()
+            .data
+        )
+        if not cancelled:
+            return []
+        sub_ids = list({row["submission_id"] for row in cancelled})
+        queued = (
+            self._client.table("plate_jobs")
+            .select("submission_id")
+            .eq("status", "queued")
+            .in_("submission_id", sub_ids)
+            .execute()
+            .data
+        )
+        return list({row["submission_id"] for row in queued})
+
+    # ------------------------------------------------------------------
     # Heartbeat (written by the poll loop, declared here for co-location)
     # ------------------------------------------------------------------
 
