@@ -257,6 +257,36 @@ class DB:
         ).execute()
 
     # ------------------------------------------------------------------
+    # 7am overnight sweep
+    # ------------------------------------------------------------------
+
+    def get_awaiting_bed_clear_jobs(self) -> list[dict]:
+        return (
+            self._client.table("plate_jobs")
+            .select("*")
+            .eq("status", "awaiting_bed_clear")
+            .execute()
+            .data
+        )
+
+    def sweep_complete_overnight_job(
+        self, job_id: str, submission_id: str, printer_id: str
+    ) -> None:
+        """7am sweep: mark job done, cancel queued siblings, release printer.
+
+        Printer status + FK are updated in a single write (atomic per ADR 0002).
+        """
+        self._client.table("plate_jobs").update({"status": "done"}).eq(
+            "id", job_id
+        ).execute()
+        self._client.table("plate_jobs").update({"status": "cancelled"}).eq(
+            "submission_id", submission_id
+        ).eq("status", "queued").execute()
+        self._client.table("printers").update(
+            {"status": "available", "reserved_for_submission_id": None}
+        ).eq("id", printer_id).execute()
+
+    # ------------------------------------------------------------------
     # Heartbeat (written by the poll loop, declared here for co-location)
     # ------------------------------------------------------------------
 

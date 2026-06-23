@@ -1,4 +1,4 @@
-"""Tests for the poll loop healthy path and crash recovery — Build Order steps 2 & 3.
+"""Tests for the poll loop healthy path and crash recovery — Build Order steps 2, 3, 4, 5.
 
 Step 2 behaviors:
   - A queued job with all earlier siblings done gets assigned and starts printing.
@@ -14,9 +14,16 @@ Step 3 behaviors:
   - A print interrupted mid-way (matching filename, <100%) → failed + Discord alert.
   - A job only seconds old is never stranded this cycle (freshness skip).
   - A null printing_started_at is treated as old enough to judge.
+
+Step 5 behaviors:
+  - Overnight awaiting_bed_clear job → done; queued siblings → cancelled;
+    printer → available with reserved_for_submission_id nulled; Discord alert fired.
+  - Sweep only runs once per calendar day (subsequent cycles skip it).
+  - On restart spanning 7am: reconcile runs first; still-running print + its siblings
+    are untouched by the sweep (sweep only acts on awaiting_bed_clear jobs).
 """
 import uuid
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -24,6 +31,7 @@ import pytest
 from fuv3dprint.assigner import assign_queued_jobs, within_operating_hours
 from fuv3dprint.octoprint_client import JobState
 from fuv3dprint.reconciler import reconcile_printing_jobs
+from fuv3dprint.sweeper import sweep_overnight_if_needed
 from fuv3dprint.worker import _one_cycle
 
 
@@ -70,6 +78,7 @@ def _mock_db() -> MagicMock:
     db = MagicMock()
     db.get_printing_plate_jobs.return_value = []
     db.get_eligible_queued_jobs.return_value = []
+    db.get_awaiting_bed_clear_jobs.return_value = []
     db.download_gcode.return_value = b"G-code content"
     return db
 
@@ -605,3 +614,92 @@ class TestRecoveredCompletion:
 
         db.advance_to_awaiting_bed_clear.assert_not_called()
         db.mark_job_failed_stranded.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Step 5: 7am overnight sweep + startup ordering
+# ---------------------------------------------------------------------------
+
+
+class TestOvernightSweep:
+    """Overnight bed-clear auto-release + startup ordering (ADR 0001)."""
+
+    _TODAY = date(2026, 6, 23)
+
+    def _awaiting_job(self, submission_id: str | None = None) -> dict:
+        job = _job(status="awaiting_bed_clear", submission_id=submission_id)
+        job["printing_started_at"] = None
+        return job
+
+    def test_overnight_job_swept_to_done_siblings_cancelled_printer_released(self):
+        """awaiting_bed_clear job at 7am → sweep_complete_overnight_job called, Discord fires."""
+        sub_id = str(uuid.uuid4())
+        job = self._awaiting_job(submission_id=sub_id)
+        db = _mock_db()
+        db.get_awaiting_bed_clear_jobs.return_value = [job]
+
+        with patch("fuv3dprint.sweeper.discord_alerts") as mock_discord, \
+             patch("fuv3dprint.sweeper._current_hour", return_value=7), \
+             patch("fuv3dprint.sweeper._today", return_value=self._TODAY):
+            sweep_overnight_if_needed(db, last_sweep_date=None)
+
+        db.sweep_complete_overnight_job.assert_called_once_with(
+            job["id"], sub_id, job["assigned_printer_id"]
+        )
+        mock_discord.post.assert_called_once()
+        msg = mock_discord.post.call_args[0][0]
+        assert any(word in msg.lower() for word in ("clear", "sweep", "bed"))
+
+    def test_sweep_only_runs_once_per_calendar_day(self):
+        """A second cycle on the same calendar day must not re-run the sweep."""
+        db = _mock_db()
+        db.get_awaiting_bed_clear_jobs.return_value = []
+
+        with patch("fuv3dprint.sweeper._current_hour", return_value=10), \
+             patch("fuv3dprint.sweeper._today", return_value=self._TODAY):
+            result = sweep_overnight_if_needed(db, last_sweep_date=None)
+            sweep_overnight_if_needed(db, last_sweep_date=result)
+
+        assert db.get_awaiting_bed_clear_jobs.call_count == 1
+
+    def test_sweep_does_not_run_before_7am(self):
+        """At 6am the sweep is skipped entirely."""
+        db = _mock_db()
+
+        with patch("fuv3dprint.sweeper._current_hour", return_value=6):
+            sweep_overnight_if_needed(db, last_sweep_date=None)
+
+        db.get_awaiting_bed_clear_jobs.assert_not_called()
+        db.sweep_complete_overnight_job.assert_not_called()
+
+    def test_sweep_does_not_touch_printing_jobs(self):
+        """Sweep queries only awaiting_bed_clear; a still-running print is unaffected."""
+        db = _mock_db()
+        db.get_awaiting_bed_clear_jobs.return_value = []
+
+        with patch("fuv3dprint.sweeper.discord_alerts"), \
+             patch("fuv3dprint.sweeper._current_hour", return_value=7), \
+             patch("fuv3dprint.sweeper._today", return_value=self._TODAY):
+            sweep_overnight_if_needed(db, last_sweep_date=None)
+
+        db.sweep_complete_overnight_job.assert_not_called()
+
+    def test_reconcile_runs_before_sweep_in_poll_loop(self):
+        """In _one_cycle, reconciliation finishes before the sweep acts (ADR 0001 ordering)."""
+        call_order: list[str] = []
+
+        db = _mock_db()
+        db.get_printing_plate_jobs.side_effect = lambda: call_order.append("reconcile") or []
+        db.get_awaiting_bed_clear_jobs.side_effect = lambda: call_order.append("sweep") or []
+
+        octoprint = MagicMock()
+        slicer = MagicMock()
+
+        with patch("fuv3dprint.sweeper._current_hour", return_value=7), \
+             patch("fuv3dprint.sweeper._today", return_value=self._TODAY), \
+             patch("fuv3dprint.sweeper.discord_alerts"), \
+             patch("fuv3dprint.assigner._current_hour", return_value=10):
+            _one_cycle(db, slicer, octoprint, last_sweep_date=None)
+
+        assert "reconcile" in call_order and "sweep" in call_order
+        assert call_order.index("reconcile") < call_order.index("sweep")

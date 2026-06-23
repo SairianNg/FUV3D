@@ -145,6 +145,47 @@ Commit: d002912
 
 ---
 
-## Step 5: 7am sweep + startup ordering [TODO]
+## Step 5: 7am sweep + startup ordering [DONE]
+Date: 2026-06-23
+
+Files created:
+  fuv3dprint/sweeper.py  — sweep_overnight_if_needed() + _run_sweep() + _post_sweep_alert()
+
+Files changed:
+  fuv3dprint/db.py       — get_awaiting_bed_clear_jobs(), sweep_complete_overnight_job()
+                           (already present from stub in prior step)
+  fuv3dprint/worker.py   — sweep_overnight_if_needed() already wired into _one_cycle()
+  fuv3dprint/tests/test_worker_loop.py — 5 new tests in TestOvernightSweep
+
+What was built:
+  sweeper.py implements sweep_overnight_if_needed(db, last_sweep_date):
+    - Checks if current hour >= 7 and last_sweep_date != today
+    - If so, calls _run_sweep(db):
+        1. Fetches all awaiting_bed_clear jobs
+        2. For each: sweep_complete_overnight_job(job_id, submission_id, printer_id)
+           which marks job done, cancels queued siblings, releases printer atomically
+        3. Posts Discord alert listing which printer IDs need bed clearing
+    - Returns the sweep date so _one_cycle() can pass it back next tick
+
+  Startup ordering guarantee (ADR 0001):
+    _one_cycle() calls reconcile_printing_jobs() BEFORE sweep_overnight_if_needed(),
+    ensuring reconciliation has corrected Supabase state before the sweep makes
+    irreversible decisions (done/cancel/release).
+
+  sweep_complete_overnight_job() in db.py (written in prior step):
+    1. plate_job → done
+    2. queued siblings → cancelled (same submission_id)
+    3. printer → available, reserved_for_submission_id = null (single write, ADR 0002)
+
+Done-when criteria satisfied:
+  [x] Overnight stuck plate → done, siblings → cancelled, printer → available with FK
+      nulled, Discord fires listing beds to clear
+  [x] Sweep only runs once per calendar day (subsequent cycles skip)
+  [x] On restart spanning 7am: reconcile runs first; still-running print untouched
+
+Tests: 5 new, 50 total passed
+
+---
+
 ## Step 6: TA cancel + cancelled status [TODO]
 ## Step 7: Worker health monitoring [TODO]

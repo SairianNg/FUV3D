@@ -19,6 +19,7 @@ from .db import DB
 from .octoprint_client import OctoPrintClient
 from .reconciler import reconcile_printing_jobs
 from .slicer import Slicer
+from .sweeper import sweep_overnight_if_needed
 
 log = logging.getLogger(__name__)
 
@@ -27,33 +28,35 @@ def run() -> None:
     db = DB()
     slicer = Slicer()
     octoprint = OctoPrintClient()
+    last_sweep_date = None
 
     log.info("Worker starting (poll interval %ds)", POLL_INTERVAL_SECS)
 
     while True:
         try:
-            _one_cycle(db, slicer, octoprint)
+            last_sweep_date = _one_cycle(db, slicer, octoprint, last_sweep_date)
         except Exception:
             log.exception("Unhandled error in poll cycle")
 
         time.sleep(POLL_INTERVAL_SECS)
 
 
-def _one_cycle(db: DB, slicer: Slicer, octoprint: OctoPrintClient) -> None:
-    """One complete poll cycle. Called by run() and directly in tests."""
+def _one_cycle(db: DB, slicer: Slicer, octoprint: OctoPrintClient, last_sweep_date=None):
+    """One complete poll cycle. Called by run() and directly in tests.
+
+    Cycle order is load-bearing (ADR 0001 + ADR 0007): reconcile must run
+    before the 7am sweep so the sweep acts on trustworthy status.
+    """
     db.write_heartbeat()
 
     reconcile_printing_jobs(db, octoprint)
 
-    # 7am overnight sweep — wired in step 5
-    _sweep_overnight_stub()
+    last_sweep_date = sweep_overnight_if_needed(db, last_sweep_date)
 
     assign_queued_jobs(db, octoprint)
     slicer.tick(db)
 
-
-def _sweep_overnight_stub() -> None:
-    """Placeholder; step 5 replaces this with the real sweep logic."""
+    return last_sweep_date
 
 
 if __name__ == "__main__":
