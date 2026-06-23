@@ -366,3 +366,13 @@ class DB:
         self._client.table("worker_heartbeat").upsert(
             {"id": "singleton", "last_seen": _utcnow()}
         ).execute()
+
+    def get_heartbeat(self) -> Optional[dict]:
+        result = (
+            self._client.table("worker_heartbeat")
+            .select("*")
+            .eq("id", "singleton")
+            .limit(1)
+            .execute()
+        )
+        return result.data[0] if result.data else None

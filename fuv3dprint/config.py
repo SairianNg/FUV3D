@@ -10,6 +10,7 @@ DISCORD_WEBHOOK_URL: str = os.environ.get("DISCORD_WEBHOOK_URL", "")
 
 POLL_INTERVAL_SECS: int = int(os.environ.get("POLL_INTERVAL_SECS", "10"))
 SLICE_DURATION_WARNING_SECS: int = int(os.environ.get("SLICE_DURATION_WARNING_SECS", "180"))
+HEARTBEAT_STALE_SECS: int = int(os.environ.get("HEARTBEAT_STALE_SECS", "120"))
 
 STL_BUCKET: str = os.environ.get("STL_BUCKET", "stl-uploads")
 GCODE_BUCKET: str = os.environ.get("GCODE_BUCKET", "gcode-outputs")

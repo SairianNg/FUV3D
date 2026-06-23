@@ -102,9 +102,9 @@ is mid-print, routes the printer through the bed-clear gate (there's plastic on
 the bed), and cancels any un-started sibling plates. The student sees
 "cancelled", not "failed".
 **Done when:**
-- [ ] Setting a mid-print job `cancelled` in Supabase → worker stops OctoPrint, printer enters bed-clear gate, un-started siblings → `cancelled`.
-- [ ] Student message reads "cancelled", distinct from "failed".
-- [ ] Cancelling never happens via FDM Monster / OctoPrint UI / PrusaLink — only via the Supabase row.
+- [x] Setting a mid-print job `cancelled` in Supabase → worker stops OctoPrint, printer enters bed-clear gate, un-started siblings → `cancelled`.
+- [x] Student message reads "cancelled", distinct from "failed".
+- [x] Cancelling never happens via FDM Monster / OctoPrint UI / PrusaLink — only via the Supabase row.
 **Covers:** stories 7, 8, 9.
 **Build after:** step 4 (the worker→OctoPrint stop path is proven by recovery first, so cancel is smoother — your call to order it here).
 
@@ -118,8 +118,8 @@ alerts Discord if it goes stale (>~2 min). A slice running longer than a
 threshold (~3 min) fires a Discord warning. (CPU/memory self-monitoring is
 deferred — nice-to-have.)
 **Done when:**
-- [ ] A stopped/frozen worker (stale heartbeat) triggers a Discord alert within ~2 min.
-- [ ] A slice exceeding the duration threshold triggers a Discord warning naming the submission.
+- [x] A stopped/frozen worker (stale heartbeat) triggers a Discord alert within ~2 min.
+- [x] A slice exceeding the duration threshold triggers a Discord warning naming the submission.
 **Covers:** stories 10, 11, 12.
 **Build after:** step 2 (heartbeat is written inside the loop).
 

@@ -18,7 +18,8 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from .config import PRUSA_SLICER_BIN, SLICER_ID
+from . import discord_alerts
+from .config import PRUSA_SLICER_BIN, SLICER_ID, SLICE_DURATION_WARNING_SECS
 
 log = logging.getLogger(__name__)
 
@@ -40,10 +41,12 @@ class Slicer:
 
     def __init__(self) -> None:
         self._active: dict[str, _SliceJob] = {}
+        self._warned: set[str] = set()
 
     def tick(self, db) -> None:
         """Check completions, then claim and start one new slice if available."""
         self._check_completions(db)
+        self._check_durations()
         self._start_pending(db)
 
     # ------------------------------------------------------------------
@@ -78,7 +81,30 @@ class Slicer:
         done = [sid for sid, job in self._active.items() if job.proc.poll() is not None]
         for sub_id in done:
             job = self._active.pop(sub_id)
+            self._warned.discard(sub_id)
             self._handle_completion(db, job)
+
+    def _check_durations(self) -> None:
+        """Fire a Discord warning for slices that have run past the duration threshold.
+
+        Fires at most once per submission — repeat warnings would be noise, not signal.
+        """
+        now = datetime.now(timezone.utc)
+        for sub_id, job in self._active.items():
+            if sub_id in self._warned:
+                continue
+            elapsed = (now - job.started_at).total_seconds()
+            if elapsed > SLICE_DURATION_WARNING_SECS:
+                minutes = int(elapsed // 60)
+                discord_alerts.post(
+                    f"Slice for submission {sub_id} has been running {minutes}m "
+                    f"(threshold: {SLICE_DURATION_WARNING_SECS // 60}m). "
+                    "Possible oversized file or CPU overload — check the laptop."
+                )
+                log.warning(
+                    "Slice duration warning for submission %s (%.0fs elapsed)", sub_id, elapsed
+                )
+                self._warned.add(sub_id)
 
     def _handle_completion(self, db, job: _SliceJob) -> None:
         try:

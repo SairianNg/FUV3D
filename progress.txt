@@ -277,4 +277,42 @@ Tests: 6 new, 62 total passed
 
 ---
 
-## Step 7: Worker health monitoring [TODO]
+## Step 7: Worker health monitoring [DONE]
+Date: 2026-06-23
+
+Files created:
+  fuv3dprint/health.py              — standalone heartbeat staleness checker
+  fuv3dprint/tests/test_health.py   — 9 new tests
+
+Files changed:
+  fuv3dprint/config.py  — added HEARTBEAT_STALE_SECS = 120
+  fuv3dprint/db.py      — added get_heartbeat() to read the heartbeat row
+  fuv3dprint/slicer.py  — added _check_durations() + _warned set
+
+What was built:
+  Heartbeat staleness check (health.py):
+    check_heartbeat(db) reads the worker_heartbeat singleton row and fires a
+    Discord alert if the timestamp is > HEARTBEAT_STALE_SECS (120s) stale or
+    if no row exists at all (worker never started).
+    Designed to be called by an external cron job / OS scheduler every ~1 min
+    (the worker cannot check its own heartbeat when frozen — the external run
+    is what makes the criterion "triggers a Discord alert within ~2 min" true).
+    Entry point: python -m fuv3dprint.health
+
+  Slice duration warning (slicer.py):
+    Slicer.tick() now calls _check_durations() after _check_completions().
+    _check_durations() iterates active (in-flight) slices and fires a Discord
+    warning naming the submission_id when elapsed time exceeds
+    SLICE_DURATION_WARNING_SECS (180s / 3 min).
+    Fires at most once per submission (self._warned set); flag cleared on
+    completion so the slicer doesn't leak state.
+
+Done-when criteria satisfied:
+  [x] Stale heartbeat (>2 min) → Discord alert naming elapsed minutes
+  [x] Missing heartbeat row → Discord alert
+  [x] Fresh heartbeat → no alert
+  [x] Slow slice (>3 min threshold) → Discord warning naming submission
+  [x] Fast slice → no warning
+  [x] Warning fires only once per submission (no repeat spam)
+
+Tests: 9 new, 71 total passed
